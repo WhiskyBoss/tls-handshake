@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TLS 交握視覺化 — 金鑰、憑證與密碼套件</title>
+<style>
+:root{--bg:#10131c;--card:#181d2b;--card2:#20273a;--ink:#e9edf7;--mut:#98a3ba;--acc:#7ee0a3;--acc2:#82b4ff;--warn:#ffb347;--bad:#ef5350;--line:#2c3550}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header{padding:20px 16px 4px;max-width:1080px;margin:auto}h1{font-size:1.5rem;margin:0 0 4px}header p{color:var(--mut);margin:0}
+main{max-width:1080px;margin:auto;padding:14px 16px 30px;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}.card h2{font-size:1.05rem;margin:0 0 10px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+input[type=text],select{background:var(--card2);color:var(--ink);border:1px solid var(--line);border-radius:9px;padding:9px 11px;font-size:.95rem}
+button{background:var(--acc);color:#06280f;border:0;border-radius:9px;padding:10px 16px;font-size:.95rem;font-weight:700;cursor:pointer}
+button.ghost{background:var(--card2);color:var(--ink);border:1px solid var(--line);font-weight:600}
+button:disabled{opacity:.45;cursor:default}
+label.chk{display:inline-flex;gap:6px;align-items:center;background:var(--card2);border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:.86rem;cursor:pointer}
+.mut{color:var(--mut);font-size:.88rem}.ok{color:var(--acc)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+.mono{font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;font-size:.84rem}
+.grid2{display:grid;gap:14px}@media(min-width:860px){.grid2{grid-template-columns:1.15fr 1fr}}
+#seq{position:relative}
+.seqhead{display:flex;justify-content:space-between;font-weight:800;margin-bottom:6px}
+.msg{margin:8px 0;padding:9px 12px;border-radius:10px;background:var(--card2);border:1px solid var(--line);opacity:.35}
+.msg.shown{opacity:1}.msg.cur{border-color:var(--acc)}
+.msg.c2s{margin-right:12%}.msg.s2c{margin-left:12%;text-align:right}
+.msg b{font-size:.95rem}.msg .det{color:var(--mut);font-size:.84rem}
+.arrow{color:var(--acc2);font-weight:800}
+table{width:100%;border-collapse:collapse;font-size:.87rem}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mut)}td.hex{font-family:ui-monospace,monospace;word-break:break-all;color:var(--acc2)}
+.cert{border:1px solid var(--line);border-radius:11px;padding:11px 13px;margin:8px 0;background:var(--card2)}
+.cert .who{font-weight:800}
+ul.checks{margin:6px 0;padding-left:1.25em}ul.checks li{margin:3px 0}
+footer{max-width:1080px;margin:auto;padding:0 16px 34px;color:var(--mut);font-size:.85rem}
+details summary{cursor:pointer;color:var(--acc2)}
+.big{font-size:1.15rem;font-weight:800}
+</style>
+</head>
+<body>
+<header>
+<h1>🔐 TLS 交握視覺化</h1>
+<p>看 TLS 1.3／1.2 如何協商密碼套件、驗證憑證鏈，並用 HKDF 一步步推導出交握與應用流量金鑰。</p>
+</header>
+<main>
+<section class="card">
+<h2>交握設定</h2>
+<div class="row">
+<label>版本 <select id="version"><option value="1.3">TLS 1.3</option><option value="1.2">TLS 1.2（對照）</option></select></label>
+<label>SNI 主機名 <input type="text" id="sni" value="www.example.com" size="20" spellcheck="false"></label>
+<label>ALPN <select id="alpn"><option value="h2,http/1.1">h2, http/1.1</option><option value="http/1.1">只有 http/1.1</option><option value="h3">只有 h3（伺服器不支援）</option></select></label>
+</div>
+<div class="row" style="margin-top:10px" id="cipherBox"></div>
+<div class="row" style="margin-top:10px">
+<label class="chk"><input type="checkbox" id="optPreferClient"> 依用戶端密碼偏好（預設依伺服器）</label>
+<label class="chk"><input type="checkbox" id="optPsk"> PSK 工作階段恢復（0-RTT）</label>
+<label class="chk"><input type="checkbox" id="optTamper"> 竄改憑證</label>
+<label class="chk"><input type="checkbox" id="optExpired"> 憑證已過期</label>
+<label class="chk"><input type="checkbox" id="optUntrusted"> 根憑證不在信任庫</label>
+<label class="chk"><input type="checkbox" id="optRevoked"> 憑證已撤銷（OCSP）</label>
+</div>
+<div class="row" style="margin-top:12px">
+<button id="btnRun">執行交握（自動播放）</button>
+<button id="btnStep" class="ghost">逐步模式</button>
+<button id="btnNext" class="ghost" disabled>下一步 ▶</button>
+<button id="btnEcdh" class="ghost">用 WebCrypto 做真 ECDH</button>
+</div>
+<p class="mut" id="ecdhOut">金鑰排程使用本頁內建的真實 SHA-256／HMAC／HKDF 實作（RFC 5869／8446 的標籤格式）；ECDH 共享秘密預設以教學用小質數 DH 示範，按上方按鈕可改用瀏覽器 WebCrypto 的真 P-256 ECDH。</p>
+<div id="verdict" aria-live="polite"></div>
+</section>
+
+<div class="grid2">
+<section class="card">
+<h2>訊息序列</h2>
+<div class="seqhead"><span>💻 用戶端</span><span>🖥️ 伺服器</span></div>
+<div id="seq"><p class="mut">尚未執行。</p></div>
+</section>
+<div style="display:grid;gap:14px;align-content:start">
+<section class="card">
+<h2>金鑰排程（Key Schedule）</h2>
+<div id="keys"><p class="mut">執行交握後顯示 HKDF 推導鏈。</p></div>
+</section>
+<section class="card">
+<h2>憑證鏈驗證</h2>
+<div id="certs"><p class="mut">執行交握後顯示。</p></div>
+</section>
+</div>
+</div>
+
+<section class="card">
+<h2>簡化說明</h2>
+<details open><summary>哪些是真的、哪些是示範？</summary>
+<ul class="mut">
+<li><b>真的：</b>SHA-256、HMAC、HKDF-Extract/Expand、TLS 1.3 的 HKDF-Expand-Label 與 Derive-Secret 標籤（"c hs traffic"、"s ap traffic" 等）皆依 RFC 8446 實作；給定相同輸入會得到與真實 TLS 相同的推導結構。</li>
+<li><b>示範：</b>預設 ECDHE 共享秘密用小質數（2³¹−1）有限域 DH，讓你看懂「雙方算出同一個秘密」；真實 TLS 用 X25519／P-256（可用上方 WebCrypto 按鈕體驗真 P-256）。</li>
+<li><b>示範：</b>憑證簽章以 HMAC 模擬（真實為 RSA/ECDSA 簽章），但驗證邏輯（鏈結、效期、SAN 萬用字元、信任庫、撤銷）是真的。</li>
+<li>不模擬實際封包加密（AEAD）、HelloRetryRequest、用戶端憑證與 TLS 1.2 的完整 PRF 細節（1.2 僅示範 master secret 推導概念）。</li>
+</ul></details>
+</section>
+</main>
+<footer>
+<p><strong>免責聲明：</strong>本頁為教育用途的 TLS 模擬器，不建立任何真實連線；密碼學原語雖為真實實作，但示範金鑰與憑證皆為虛構，請勿用於任何正式用途。規格以 RFC 8446（TLS 1.3）為準。</p>
+</footer>
+
+<script>
+"use strict";
+/* ---------- SHA-256 (pure JS, FIPS 180-4) ---------- */
+const K256=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+const rotr=(x,n)=>((x>>>n)|(x<<(32-n)))>>>0;
+function sha256(bytes){
+  const H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const bitLen=bytes.length*8, total=Math.ceil((bytes.length+9)/64)*64;
+  const m=new Uint8Array(total); m.set(bytes); m[bytes.length]=0x80;
+  const dv=new DataView(m.buffer); dv.setUint32(total-4,bitLen>>>0); dv.setUint32(total-8,Math.floor(bitLen/4294967296));
+  const w=new Uint32Array(64);
+  for(let off=0;off<total;off+=64){
+    for(let i=0;i<16;i++) w[i]=dv.getUint32(off+i*4);
+    for(let i=16;i<64;i++){ const s0=rotr(w[i-15],7)^rotr(w[i-15],18)^(w[i-15]>>>3);
+      const s1=rotr(w[i-2],17)^rotr(w[i-2],19)^(w[i-2]>>>10);
+      w[i]=(w[i-16]+s0+w[i-7]+s1)>>>0; }
+    let [a,b,c,d,e,f,g,h]=H;
+    for(let i=0;i<64;i++){
+      const S1=rotr(e,6)^rotr(e,11)^rotr(e,25), ch=((e&f)^(~e&g))>>>0;
+      const t1=(h+S1+ch+K256[i]+w[i])>>>0, S0=rotr(a,2)^rotr(a,13)^rotr(a,22), maj=((a&b)^(a&c)^(b&c))>>>0;
+      const t2=(S0+maj)>>>0; h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0;
+    }
+    H[0]=(H[0]+a)>>>0;H[1]=(H[1]+b)>>>0;H[2]=(H[2]+c)>>>0;H[3]=(H[3]+d)>>>0;
+    H[4]=(H[4]+e)>>>0;H[5]=(H[5]+f)>>>0;H[6]=(H[6]+g)>>>0;H[7]=(H[7]+h)>>>0;
+  }
+  const out=new Uint8Array(32), odv=new DataView(out.buffer);
+  H.forEach((v,i)=>odv.setUint32(i*4,v)); return out;
+}
+const enc=s=>new TextEncoder().encode(s);
+const hex=b=>[...b].map(x=>x.toString(16).padStart(2,"0")).join("");
+const unhex=h=>new Uint8Array(h.match(/../g).map(x=>parseInt(x,16)));
+const concat=(...arrs)=>{const n=arrs.reduce((a,b)=>a+b.length,0),o=new Uint8Array(n);let p=0;
+  for(const a of arrs){o.set(a,p);p+=a.length;}return o;};
+const sha256Hex=s=>hex(sha256(typeof s==="string"?enc(s):s));
+function hmac(key,msg){
+  if(key.length>64) key=sha256(key);
+  const k=new Uint8Array(64); k.set(key);
+  const ipad=k.map(x=>x^0x36), opad=k.map(x=>x^0x5c);
+  return sha256(concat(opad,sha256(concat(ipad,msg))));
+}
+/* ---------- HKDF (RFC 5869) + TLS 1.3 labels (RFC 8446 §7.1) ---------- */
+const ZEROS=new Uint8Array(32);
+const hkdfExtract=(salt,ikm)=>hmac(salt.length?salt:ZEROS,ikm);
+function hkdfExpand(prk,info,len){
+  const out=[]; let t=new Uint8Array(0), produced=0;
+  for(let i=1;produced<len;i++){ t=hmac(prk,concat(t,info,new Uint8Array([i]))); out.push(t); produced+=t.length; }
+  return concat(...out).slice(0,len);
+}
+function hkdfExpandLabel(secret,label,context,len){
+  const full=enc("tls13 "+label);
+  const info=concat(new Uint8Array([len>>8,len&255,full.length]),full,
+    new Uint8Array([context.length]),context);
+  return hkdfExpand(secret,info,len||32);
+}
+const deriveSecret=(secret,label,transcriptHash)=>hkdfExpandLabel(secret,label,transcriptHash,32);
+const EMPTY_HASH=sha256(new Uint8Array(0));
+
+function deriveKeySchedule(opts){
+  const psk=opts.psk||null, ecdhe=opts.ecdhe, tCHSH=opts.transcriptCHSH, tFull=opts.transcriptFull;
+  const early=hkdfExtract(ZEROS,psk||ZEROS);
+  const binderKey=deriveSecret(early,psk?"res binder":"ext binder",EMPTY_HASH);
+  const handshake=hkdfExtract(deriveSecret(early,"derived",EMPTY_HASH),ecdhe);
+  const cHs=deriveSecret(handshake,"c hs traffic",tCHSH);
+  const sHs=deriveSecret(handshake,"s hs traffic",tCHSH);
+  const master=hkdfExtract(deriveSecret(handshake,"derived",EMPTY_HASH),ZEROS);
+  const cAp=deriveSecret(master,"c ap traffic",tFull);
+  const sAp=deriveSecret(master,"s ap traffic",tFull);
+  const exporter=deriveSecret(master,"exp master",tFull);
+  const resumption=deriveSecret(master,"res master",tFull);
+  const finishedKey=s=>hkdfExpandLabel(s,"finished",new Uint8Array(0),32);
+  const trafficKeys=s=>({key:hkdfExpandLabel(s,"key",new Uint8Array(0),16),
+                         iv:hkdfExpandLabel(s,"iv",new Uint8Array(0),12)});
+  return {early,binderKey,handshake,cHs,sHs,master,cAp,sAp,exporter,resumption,
+    cFinishedKey:finishedKey(cHs),sFinishedKey:finishedKey(sHs),
+    cApKeys:trafficKeys(cAp),sApKeys:trafficKeys(sAp),
+    hex:{early:hex(early),handshake:hex(handshake),cHs:hex(cHs),sHs:hex(sHs),master:hex(master),
+      cAp:hex(cAp),sAp:hex(sAp),exporter:hex(exporter),resumption:hex(resumption),
+      cApKey:hex(trafficKeys(cAp).key),sApKey:hex(trafficKeys(sAp).key)}};
+}
+
+/* ---------- Toy finite-field DH (teaching) ---------- */
+function modpow(base,exp,mod){ let r=1n; base%=mod;
+  while(exp>0n){ if(exp&1n) r=r*base%mod; base=base*base%mod; exp>>=1n; } return r; }
+function toyDH(aPriv,bPriv){
+  const p=2147483647n,g=5n;
+  const aPub=modpow(g,BigInt(aPriv),p), bPub=modpow(g,BigInt(bPriv),p);
+  const s1=modpow(bPub,BigInt(aPriv),p), s2=modpow(aPub,BigInt(bPriv),p);
+  return {p:p.toString(),g:5,aPub:aPub.toString(),bPub:bPub.toString(),
+    shared:s1.toString(),agree:s1===s2,sharedBytes:sha256(enc("toy-dh:"+s1.toString()))};
+}
+
+/* ---------- Negotiation ---------- */
+const CIPHERS_13=["TLS_AES_128_GCM_SHA256","TLS_AES_256_GCM_SHA384","TLS_CHACHA20_POLY1305_SHA256"];
+const CIPHERS_12=["ECDHE-ECDSA-AES128-GCM-SHA256","ECDHE-RSA-AES128-GCM-SHA256","ECDHE-RSA-AES256-GCM-SHA384","ECDHE-RSA-CHACHA20-POLY1305"];
+const SERVER_PREF_13=["TLS_AES_256_GCM_SHA384","TLS_CHACHA20_POLY1305_SHA256","TLS_AES_128_GCM_SHA256"];
+const SERVER_PREF_12=["ECDHE-RSA-CHACHA20-POLY1305","ECDHE-RSA-AES128-GCM-SHA256","ECDHE-ECDSA-AES128-GCM-SHA256","ECDHE-RSA-AES256-GCM-SHA384"];
+const VHOSTS={"www.example.com":{cert:"www",alpn:["h2","http/1.1"]},
+  "api.example.com":{cert:"api",alpn:["h2"]},"example.com":{cert:"www",alpn:["http/1.1"]}};
+function negotiate(opts){
+  const version=opts.version||"1.3";
+  const client=version==="1.3"?(opts.clientCiphers13||CIPHERS_13):(opts.clientCiphers12||CIPHERS_12);
+  const serverPref=version==="1.3"?SERVER_PREF_13:SERVER_PREF_12;
+  const order=opts.preferClient?client:serverPref;
+  const cipher=order.find(c=>client.includes(c)&&serverPref.includes(c))||null;
+  if(!cipher) return {ok:false,alert:"handshake_failure",reason:"沒有雙方都支援的密碼套件"};
+  const sni=(opts.sni||"").toLowerCase();
+  const vhost=VHOSTS[sni]||null;
+  const serverAlpn=vhost?vhost.alpn:["http/1.1"];
+  const alpn=(opts.alpn||["h2","http/1.1"]).find(a=>serverAlpn.includes(a))||null;
+  if(!alpn) return {ok:false,alert:"no_application_protocol",reason:"ALPN 沒有交集（伺服器支援 "+serverAlpn.join(", ")+"）",cipher,version};
+  return {ok:true,version,cipher,alpn,sni,vhost:vhost?sni:"（預設主機）",certName:vhost?vhost.cert:"www",
+    rtts:version==="1.3"?(opts.psk?0:1):2};
+}
+
+/* ---------- Certificates (HMAC-simulated signatures, real validation logic) ---------- */
+const CA_KEYS={root:enc("demo-root-ca-key"),inter:enc("demo-intermediate-ca-key"),leaf:enc("demo-leaf-key")};
+function signCert(cert,issuerKey){
+  return hex(hmac(issuerKey,enc([cert.subject,cert.issuer,cert.san.join(","),cert.notBefore,cert.notAfter,cert.serial].join("|"))));
+}
+function makeCertChain(opts){
+  opts=opts||{}; const now=opts.now||Date.UTC(2026,0,1);
+  const DAY=86400000, host=opts.hostname||"www.example.com";
+  const root={subject:"Demo Root CA",issuer:"Demo Root CA",san:[],serial:"01",
+    notBefore:now-365*DAY,notAfter:now+3650*DAY};
+  root.signature=signCert(root,CA_KEYS.root);
+  const inter={subject:"Demo Intermediate CA",issuer:"Demo Root CA",san:[],serial:"02",
+    notBefore:now-180*DAY,notAfter:now+1825*DAY};
+  inter.signature=signCert(inter,CA_KEYS.root);
+  const leaf={subject:host,issuer:"Demo Intermediate CA",serial:"03",
+    san:opts.san||["www.example.com","*.example.com","api.example.com","example.com"],
+    notBefore:now-30*DAY,notAfter:opts.expired?now-DAY:now+397*DAY};
+  leaf.signature=signCert(leaf,CA_KEYS.inter);
+  if(opts.tamper) leaf.subject="evil.example.com"; // 改了內容但簽章沒更新
+  return [leaf,inter,root];
+}
+const ISSUER_KEYS={"Demo Root CA":CA_KEYS.root,"Demo Intermediate CA":CA_KEYS.inter};
+function sanMatches(san,host){
+  host=host.toLowerCase();
+  return san.some(p=>{ p=p.toLowerCase();
+    if(p.startsWith("*.")){ const suffix=p.slice(1);
+      return host.endsWith(suffix)&&host.slice(0,-suffix.length).indexOf(".")<0&&host.length>suffix.length; }
+    return p===host; });
+}
+function validateChain(chain,hostname,opts){
+  opts=opts||{}; const now=opts.now||Date.UTC(2026,0,1);
+  const trust=opts.trustStore||["Demo Root CA"], revoked=opts.revoked||[];
+  const checks=[];
+  chain.forEach((c,i)=>{
+    checks.push({name:c.subject+" 效期",ok:now>=c.notBefore&&now<=c.notAfter,
+      detail:new Date(c.notBefore).toISOString().slice(0,10)+" ~ "+new Date(c.notAfter).toISOString().slice(0,10)});
+    const key=ISSUER_KEYS[c.issuer];
+    checks.push({name:c.subject+" 簽章（由 "+c.issuer+" 簽）",ok:!!key&&signCert(c,key)===c.signature,
+      detail:"HMAC 模擬簽章比對"});
+    if(i<chain.length-1) checks.push({name:"鏈結 "+c.subject+" → "+chain[i+1].subject,
+      ok:c.issuer===chain[i+1].subject,detail:"issuer 欄位須等於上一層 subject"});
+  });
+  const leaf=chain[0];
+  checks.push({name:"主機名 SAN 比對（"+hostname+"）",ok:sanMatches(leaf.san,hostname),
+    detail:"SAN: "+leaf.san.join(", ")});
+  checks.push({name:"根憑證在信任庫",ok:trust.includes(chain[chain.length-1].subject),
+    detail:chain[chain.length-1].subject});
+  checks.push({name:"撤銷狀態（OCSP）",ok:!revoked.includes(leaf.serial),
+    detail:revoked.includes(leaf.serial)?"序號 "+leaf.serial+" 已撤銷":"未撤銷"});
+  return {ok:checks.every(c=>c.ok),checks};
+}
+
+/* ---------- Handshake builder ---------- */
+function buildHandshake(opts){
+  opts=opts||{};
+  const neg=negotiate(opts);
+  const dh=toyDH(opts.aPriv||1234567,opts.bPriv||7654321);
+  const psk=opts.psk?sha256(enc("resumption-psk-from-previous-session")):null;
+  const sni=opts.sni||"www.example.com";
+  const msgs=[];
+  const push=(from,name,detail,encrypted)=>msgs.push({from,name,detail,encrypted:!!encrypted});
+  push("client","ClientHello",
+    `supported_versions: TLS ${neg.version||opts.version||"1.3"} · cipher_suites: ${((opts.version==="1.2"?opts.clientCiphers12:opts.clientCiphers13)||[]).join(", ")||"（預設清單）"} · SNI: ${sni} · ALPN: ${(opts.alpn||["h2","http/1.1"]).join(", ")} · key_share: DH 公開值 ${dh.aPub}${psk?" · psk_key_exchange_modes + pre_shared_key（附 binder）":""}`);
+  if(!neg.ok){ push("server","Alert: "+neg.alert,neg.reason,true);
+    return {ok:false,neg,messages:msgs,dh}; }
+  const chain=makeCertChain({hostname:sni,expired:opts.expired,tamper:opts.tamper});
+  const validation=validateChain(chain,sni,{trustStore:opts.untrusted?[]:undefined,
+    revoked:opts.revoked?[chain[0].serial]:[]});
+  let schedule=null;
+  if(neg.version==="1.3"){
+    push("server","ServerHello",`選定 ${neg.cipher} · key_share: DH 公開值 ${dh.bPub}（雙方各自算出共享秘密 ${dh.shared}）`);
+    const tCHSH=sha256(enc(msgs.map(m=>m.name+m.detail).join("|")));
+    schedule=deriveKeySchedule({psk,ecdhe:dh.sharedBytes,transcriptCHSH:tCHSH,
+      transcriptFull:sha256(enc("full-transcript:"+hex(tCHSH)+":"+neg.cipher))});
+    push("server","{EncryptedExtensions}",`ALPN 選定：${neg.alpn} · 虛擬主機：${neg.vhost}`,true);
+    if(!psk) push("server","{Certificate}",`葉憑證 ${chain[0].subject} ← ${chain[1].subject} ← ${chain[2].subject}`,true);
+    else push("server","{跳過 Certificate}","PSK 模式以先前工作階段的 PSK 認證伺服器，不再送憑證",true);
+    if(!psk) push("server","{CertificateVerify}","以憑證私鑰對交握逐字稿（transcript）簽章，證明持有私鑰",true);
+    push("server","{Finished}","HMAC(finished_key, 逐字稿雜湊) — 用戶端驗證後才信任以上全部內容",true);
+    if(psk) push("client","(0-RTT Early Data)","用戶端在第一個 flight 就能送加密的應用資料（有重放風險，僅限冪等請求）",true);
+    push("client","{Finished}","用戶端 Finished — 之後雙方切換到 application traffic keys",true);
+    push("server","{NewSessionTicket}","伺服器發放恢復票證，下次可用 PSK 恢復（resumption master secret 推導）",true);
+  }else{
+    push("server","ServerHello",`選定 TLS 1.2 · ${neg.cipher} · ALPN: ${neg.alpn}`);
+    push("server","Certificate",`葉憑證 ${chain[0].subject} ← ${chain[1].subject} ← ${chain[2].subject}（明文傳送）`);
+    push("server","ServerKeyExchange",`ECDHE 參數 + 簽章（DH 公開值 ${dh.bPub}）`);
+    push("server","ServerHelloDone","伺服器第一個 flight 結束 — 用戶端已等 1 RTT");
+    push("client","ClientKeyExchange",`用戶端 DH 公開值 ${dh.aPub}，雙方算出 pre-master secret`);
+    push("client","ChangeCipherSpec + {Finished}","切換加密並送 Finished",true);
+    push("server","ChangeCipherSpec + {Finished}","伺服器 Finished — 共 2 RTT 才能送應用資料",true);
+    const master=hkdfExpand(dh.sharedBytes,enc("master secret|client-random|server-random"),48);
+    schedule={hex:{master:hex(master.slice(0,32))},note:"TLS 1.2 以 PRF 從 pre-master 推導 master secret（此處以 HKDF 示範概念）"};
+  }
+  return {ok:validation.ok,neg,messages:msgs,dh,chain,validation,schedule,psk:!!psk,
+    rtts:neg.rtts,alert:validation.ok?null:"bad_certificate"};
+}
+
+/* ---------- Real ECDH via WebCrypto (optional) ---------- */
+async function runRealECDH(){
+  if(!(window.crypto&&crypto.subtle)) return {supported:false,reason:"此環境沒有 WebCrypto subtle"};
+  try{
+    const mk=()=>crypto.subtle.generateKey({name:"ECDH",namedCurve:"P-256"},true,["deriveBits"]);
+    const [a,b]=await Promise.all([mk(),mk()]);
+    const derive=(priv,pub)=>crypto.subtle.deriveBits({name:"ECDH",public:pub},priv,256);
+    const [s1,s2]=await Promise.all([derive(a.privateKey,b.publicKey),derive(b.privateKey,a.publicKey)]);
+    const h1=hex(new Uint8Array(s1)),h2=hex(new Uint8Array(s2));
+    return {supported:true,agree:h1===h2,sharedHex:h1};
+  }catch(e){ return {supported:false,reason:String(e&&e.message||e)}; }
+}
+
+/* ---------- UI ---------- */
+const $=id=>document.getElementById(id);
+const state={result:null,shown:0,timer:null,realEcdh:null};
+function renderCipherBox(){
+  const v=$("version").value, list=v==="1.3"?CIPHERS_13:CIPHERS_12;
+  $("cipherBox").innerHTML='<span class="mut">用戶端提供的密碼套件：</span>'+list.map((c,i)=>
+    `<label class="chk"><input type="checkbox" class="cipher" value="${c}" checked> ${c}</label>`).join("");
+}
+$("version").onchange=renderCipherBox; renderCipherBox();
+function collectOpts(){
+  const v=$("version").value;
+  const offered=[...document.querySelectorAll(".cipher:checked")].map(x=>x.value);
+  return {version:v,sni:$("sni").value.trim()||"www.example.com",
+    alpn:$("alpn").value.split(","),preferClient:$("optPreferClient").checked,
+    psk:$("optPsk").checked&&v==="1.3",tamper:$("optTamper").checked,expired:$("optExpired").checked,
+    untrusted:$("optUntrusted").checked,revoked:$("optRevoked").checked,
+    clientCiphers13:v==="1.3"?offered:CIPHERS_13,clientCiphers12:v==="1.2"?offered:CIPHERS_12};
+}
+function render(){
+  const r=state.result; if(!r) return;
+  $("seq").innerHTML=r.messages.map((m,i)=>`<div class="msg ${m.from==="client"?"c2s":"s2c"} ${i<=state.shown?"shown":""} ${i===state.shown?"cur":""}">
+    <span class="arrow">${m.from==="client"?"——▶":"◀——"}</span> <b>${m.name}</b>${m.encrypted?' <span class="warn">🔒加密</span>':""}
+    <div class="det">${m.detail}</div></div>`).join("");
+  const done=state.shown>=r.messages.length-1;
+  $("btnNext").disabled=done;
+  if(!done){ $("verdict").innerHTML='<p class="mut">交握進行中…（第 '+(state.shown+1)+' / '+r.messages.length+' 則）</p>'; return; }
+  if(!r.neg.ok) $("verdict").innerHTML=`<p class="big bad">⛔ 交握失敗：${r.neg.alert}</p><p class="mut">${r.neg.reason}</p>`;
+  else if(!r.validation.ok) $("verdict").innerHTML=`<p class="big bad">⛔ 憑證驗證失敗（bad_certificate）</p><p class="mut">已協商 ${r.neg.cipher}，但用戶端中止連線 — 見下方檢查清單。</p>`;
+  else $("verdict").innerHTML=`<p class="big ok">✅ 交握成功 — TLS ${r.neg.version} · ${r.neg.cipher} · ALPN ${r.neg.alpn}</p>
+    <p class="mut">${r.rtts===0?"0-RTT 恢復：第一個 flight 即可送資料":r.rtts+" RTT 後可送應用資料"}${r.psk?"（PSK 恢復模式）":""} · DH 雙方共享秘密一致：${r.dh.agree?"是":"否"}</p>`;
+  renderKeys(r); renderCerts(r);
+}
+function renderKeys(r){
+  if(!r.schedule){ $("keys").innerHTML='<p class="mut">協商失敗，未推導金鑰。</p>'; return; }
+  const rows=r.neg.version==="1.3"?[
+    ["Early Secret","HKDF-Extract(0, "+(r.psk?"PSK":"0")+")",r.schedule.hex.early],
+    ["Handshake Secret","Extract(Derive(Early,\"derived\"), ECDHE 共享秘密)",r.schedule.hex.handshake],
+    ["c hs traffic","Derive(Handshake, \"c hs traffic\", H(CH…SH))",r.schedule.hex.cHs],
+    ["s hs traffic","Derive(Handshake, \"s hs traffic\", H(CH…SH))",r.schedule.hex.sHs],
+    ["Master Secret","Extract(Derive(Handshake,\"derived\"), 0)",r.schedule.hex.master],
+    ["c ap traffic","Derive(Master, \"c ap traffic\", H(CH…sFinished))",r.schedule.hex.cAp],
+    ["s ap traffic","Derive(Master, \"s ap traffic\", H(CH…sFinished))",r.schedule.hex.sAp],
+    ["c ap key (AES-128)","Expand-Label(c ap traffic, \"key\", \"\", 16)",r.schedule.hex.cApKey],
+    ["s ap key (AES-128)","Expand-Label(s ap traffic, \"key\", \"\", 16)",r.schedule.hex.sApKey],
+    ["Resumption Master","Derive(Master, \"res master\", …) → 下次 PSK",r.schedule.hex.resumption]]
+    :[["Master Secret（1.2 示範）",r.schedule.note,r.schedule.hex.master]];
+  $("keys").innerHTML='<div style="overflow-x:auto"><table><thead><tr><th>秘密</th><th>推導方式</th><th>值（hex）</th></tr></thead><tbody>'+
+    rows.map(x=>`<tr><td><b>${x[0]}</b></td><td class="mut">${x[1]}</td><td class="hex">${x[2].slice(0,32)}…</td></tr>`).join("")+
+    "</tbody></table></div>";
+}
+function renderCerts(r){
+  if(!r.chain){ $("certs").innerHTML='<p class="mut">協商失敗，未收到憑證。</p>'; return; }
+  $("certs").innerHTML=r.chain.map((c,i)=>`<div class="cert"><span class="who">${["🍃 葉憑證","🔗 中繼 CA","🏛️ 根 CA"][i]}：${c.subject}</span>
+    <div class="mut">簽發者：${c.issuer} · 序號 ${c.serial} · 效期 ${new Date(c.notBefore).toISOString().slice(0,10)} ~ ${new Date(c.notAfter).toISOString().slice(0,10)}${c.san.length?"<br>SAN："+c.san.join(", "):""}</div></div>`).join("")+
+    '<ul class="checks">'+r.validation.checks.map(c=>`<li>${c.ok?'<span class="ok">✔</span>':'<span class="bad">✘</span>'} ${c.name} <span class="mut">— ${c.detail}</span></li>`).join("")+"</ul>";
+}
+function run(auto){
+  clearInterval(state.timer);
+  state.result=buildHandshake(collectOpts()); state.shown=0; render();
+  if(auto) state.timer=setInterval(()=>{ if(state.shown<state.result.messages.length-1){state.shown++;render();}
+    else clearInterval(state.timer); },700);
+}
+$("btnRun").onclick=()=>run(true);
+$("btnStep").onclick=()=>run(false);
+$("btnNext").onclick=()=>{ if(state.result&&state.shown<state.result.messages.length-1){state.shown++;render();} };
+$("btnEcdh").onclick=async()=>{ const r=await runRealECDH(); state.realEcdh=r;
+  $("ecdhOut").innerHTML=r.supported
+    ?`✅ WebCrypto 真 P-256 ECDH 完成：雙方獨立算出的共享秘密${r.agree?"<b>完全一致</b>":"不一致（不應發生）"}<br><span class="mono">${r.sharedHex}</span>`
+    :"⚠️ 此環境不支援 WebCrypto subtle（"+r.reason+"），維持教學用 DH 示範。"; };
+
+window.__app={sha256,sha256Hex,hmac,hkdfExtract,hkdfExpand,hkdfExpandLabel,deriveSecret,deriveKeySchedule,
+  toyDH,negotiate,makeCertChain,validateChain,sanMatches,buildHandshake,runRealECDH,hex,unhex,enc,
+  CIPHERS_13,CIPHERS_12,SERVER_PREF_13,SERVER_PREF_12,state,
+  runHandshake:opts=>{ state.result=buildHandshake(opts||collectOpts());
+    state.shown=state.result.messages.length-1; render(); return state.result; }};
+</script>
+</body>
+</html>
